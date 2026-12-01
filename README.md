@@ -122,7 +122,7 @@ Clone the tools repository and run the installer:
 ```bash
 git clone <your-tools-repo>
 cd <your-tools-repo>
-bash install_gcs_git_tools.sh
+bash install_gcs_git_tools
 ```
 
 The installer places the commands in:
@@ -588,7 +588,7 @@ Direct backend for `gcsstatus`.
 ```text
 version: 1
 type: file
-uri: gs://git-myorg-myrepo/data/train.parquet
+uri: gs://git-myorg-myrepo/objects/<sha256>
 sha256: 2d4f6f5f4c...
 size_bytes: 842931234
 source_repo_relpath: data/train.parquet
@@ -599,8 +599,8 @@ source_repo_relpath: data/train.parquet
 ```text
 version: 1
 type: dir
-uri: gs://git-myorg-myrepo/models/run_01
-manifest_uri: gs://git-myorg-myrepo/models/run_01.__manifest__.tsv
+uri: gs://git-myorg-myrepo/directories/<manifest_sha256>
+manifest_uri: gs://git-myorg-myrepo/manifests/<manifest_sha256>.tsv
 manifest_sha256: 7305f7...
 file_count: 12
 total_bytes: 3240932
@@ -736,6 +736,10 @@ Tradeoff:
 - fewer pipeline and data-versioning features
 
 ---
+
+## Storage and compatibility
+
+New uploads use content-addressed object paths and no-clobber uploads. Older pointers remain readable using their original URIs; overwritten legacy objects cannot be recovered by this tool. Directory snapshots use a manifest-addressed prefix. Pull skips matching local files and verifies downloads before replacing them. Existing tracked artifacts are rejected: explicitly remove them from the Git index first. `gcsinit --bucket` persists the bucket in local Git configuration (not shared with clones). `--no-commit` also disables push. Automatic commits are path-limited; existing edits to the managed pointer or `.gitignore` may still be included.
 
 ## Known behavior and caveats
 
