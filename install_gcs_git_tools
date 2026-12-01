@@ -98,7 +98,9 @@ infer_org_and_repo() {
 }
 
 default_bucket() {
-  local org repo
+  local org repo configured
+  configured="$(git config --local --get gcstools.bucket || true)"
+  if [[ -n "$configured" ]]; then printf '%s' "$configured"; return; fi
   IFS=$'\t' read -r org repo < <(infer_org_and_repo)
   printf 'git-%s-%s' "$org" "$repo"
 }
@@ -198,6 +200,8 @@ cmd_init() {
   [[ -n "$bucket" ]] || bucket="$(default_bucket)"
   ensure_bucket "$bucket" "$location" "$project" "$STORAGE_CLASS_DEFAULT"
 
+  git config --local gcstools.bucket "$bucket"
+  cd "$(repo_root)"
   touch .gitignore
   if ! grep -Fq '# --- git-gcs managed artifacts ---' .gitignore; then
     cat >> .gitignore <<'GITEOF'
@@ -248,6 +252,8 @@ cmd_add() {
   local root rel base pointer_abs pointer_rel gcs_base
   root="$(repo_root)"
   rel="$(rel_to_repo "$local_path")"
+  [[ "$rel" != "." && "$rel" != .git && "$rel" != .git/* ]] || die "Refusing repository root or Git metadata"
+  [[ -z "$(git -C "$root" ls-files -- "$rel")" ]] || die "Artifact is already tracked; remove it from the index explicitly first: $rel"
   base="$(basename "$rel")"
 
   if [[ -z "$pointer" ]]; then
@@ -273,11 +279,11 @@ cmd_add() {
     local sha size uri
     sha="$(sha256_file "$local_path")"
     size="$(file_size_bytes "$local_path")"
-    uri="gs://$bucket/$gcs_base"
+    uri="gs://$bucket/objects/$sha"
 
     echo "Uploading file: $local_path"
     echo "To:            $uri"
-    gcloud storage cp "$local_path" "$uri"
+    gcloud storage cp --no-clobber "$local_path" "$uri"
 
     cat > "$pointer_abs" <<POINTEREOF
 version: 1
@@ -299,12 +305,16 @@ POINTEREOF
     manifest_sha="$(sha256_file "$manifest_tmp")"
     file_count="$(wc -l < "$manifest_tmp" | awk '{print $1}')"
     total_bytes="$(awk -F'\t' '{s+=$3} END {print s+0}' "$manifest_tmp")"
-    manifest_uri="gs://$bucket/$gcs_base.__manifest__.tsv"
+    uri="gs://$bucket/directories/$manifest_sha"
+    manifest_uri="gs://$bucket/manifests/$manifest_sha.tsv"
 
     echo "Uploading directory: $local_path"
     echo "To:                 $uri"
-    gcloud storage cp --recursive "$local_path" "$uri"
-    gcloud storage cp "$manifest_tmp" "$manifest_uri"
+    while IFS=$'\t' read -r member member_sha member_size; do
+      [[ "$(sha256_file "$local_path/$member")" == "$member_sha" ]] || die "Artifact changed during upload: $member"
+      gcloud storage cp --no-clobber "$local_path/$member" "$uri/$member"
+    done < "$manifest_tmp"
+    gcloud storage cp --no-clobber "$manifest_tmp" "$manifest_uri"
     rm -f "$manifest_tmp"
 
     cat > "$pointer_abs" <<POINTEREOF
@@ -328,9 +338,9 @@ POINTEREOF
   echo "Wrote pointer: $pointer_rel"
 
   if [[ $do_commit -eq 1 ]]; then
-    git add "$pointer_rel" .gitignore
-    if ! git diff --cached --quiet -- "$pointer_rel" .gitignore 2>/dev/null; then
-      git commit -m "Add GCS pointer for $rel" || true
+    git -C "$root" add -- "$pointer_rel" .gitignore
+    if ! git -C "$root" diff --cached --quiet -- "$pointer_rel" .gitignore 2>/dev/null; then
+      git -C "$root" commit -m "Add GCS pointer for $rel" -- "$pointer_rel" .gitignore
       echo "Committed pointer."
     else
       echo "No staged changes to commit for $pointer_rel"
@@ -364,11 +374,17 @@ pull_from_pointer() {
     sha="$(read_kv sha256 "$ptr")"
     echo "Downloading file: $uri"
     echo "To:               $out"
-    gcloud storage cp "$uri" "$out"
-    if [[ -n "$sha" ]]; then
-      got="$(sha256_file "$out")"
-      [[ "$got" == "$sha" ]] || die "SHA256 mismatch for $out"
+    if [[ -n "$sha" && -f "$out" && "$(sha256_file "$out")" == "$sha" ]]; then
+      echo "Already current: $out"; return
     fi
+    local tmp_file
+    tmp_file="$(mktemp "$(dirname "$out")/.gcs-download.XXXXXX")"
+    if ! gcloud storage cp "$uri" "$tmp_file"; then rm -f "$tmp_file"; die "Download failed: $uri"; fi
+    if [[ -n "$sha" ]]; then
+      got="$(sha256_file "$tmp_file")"
+      [[ "$got" == "$sha" ]] || { rm -f "$tmp_file"; die "SHA256 mismatch for $out"; }
+    fi
+    mv -f -- "$tmp_file" "$out"
     echo "OK: $out"
 
   elif [[ "$type" == "dir" ]]; then
@@ -391,11 +407,16 @@ pull_from_pointer() {
 
     while IFS=$'\t' read -r rel sha _size; do
       [[ -n "$rel" ]] || continue
+      [[ "$rel" != /* && "/$rel/" != *"/../"* && "/$rel/" != *"/./"* ]] || die "Unsafe manifest path: $rel"
       mkdir -p "$out/$(dirname "$rel")"
-      gcloud storage cp "$uri/$rel" "$out/$rel"
-      local got
-      got="$(sha256_file "$out/$rel")"
-      [[ "$got" == "$sha" ]] || die "SHA256 mismatch for $out/$rel"
+      [[ "$(realpath -m "$out/$rel")" == "$(realpath "$out")/"* ]] || die "Unsafe resolved path: $rel"
+      if [[ -f "$out/$rel" && "$(sha256_file "$out/$rel")" == "$sha" ]]; then continue; fi
+      local got tmp_member
+      tmp_member="$(mktemp "$(dirname "$out/$rel")/.gcs-download.XXXXXX")"
+      if ! gcloud storage cp "$uri/$rel" "$tmp_member"; then rm -f "$tmp_member"; die "Download failed: $rel"; fi
+      got="$(sha256_file "$tmp_member")"
+      [[ "$got" == "$sha" ]] || { rm -f "$tmp_member"; die "SHA256 mismatch for $out/$rel"; }
+      mv -f -- "$tmp_member" "$out/$rel"
     done < "$tmp_manifest"
 
     rm -f "$tmp_manifest"
@@ -409,7 +430,7 @@ pull_from_pointer() {
 collect_pointers_under() {
   local dir="$1"
   [[ -d "$dir" ]] || die "Directory not found: $dir"
-  find "$dir" -type f -name '*.gcs' | sort
+  find "$dir" -name .git -prune -o -type f -name '*.gcs' -print | sort
 }
 
 cmd_pull() {
@@ -433,7 +454,7 @@ cmd_pull() {
   need_cmd sha256sum
 
   [[ -n "$bucket" ]] || bucket="$(default_bucket)"
-  ensure_bucket "$bucket" "$location" "$project" "$STORAGE_CLASS_DEFAULT"
+  # Restore from the explicit URIs in pointers; no bucket creation needed.
 
   local root ptrs=()
   root="$(repo_root)"
@@ -443,7 +464,7 @@ cmd_pull() {
   elif [[ -n "$dir" ]]; then
     while IFS= read -r f; do ptrs+=("$f"); done < <(collect_pointers_under "$dir")
   elif [[ $pull_all -eq 1 ]]; then
-    while IFS= read -r f; do ptrs+=("$f"); done < <(find "$root" -type f -name '*.gcs' | sort)
+    while IFS= read -r f; do ptrs+=("$f"); done < <(find "$root" -name .git -prune -o -type f -name '*.gcs' -print | sort)
   else
     die "Specify one of: --pointer POINTER.gcs, --dir DIRECTORY, or --all"
   fi
@@ -575,6 +596,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$target" ]] || { usage; exit 1; }
+[[ "$do_commit" -eq 1 ]] || do_push=0
 
 threshold_re='^[0-9]+([.][0-9]+)?$'
 [[ "$threshold_mb" =~ $threshold_re ]] || { echo "ERROR: threshold must be numeric"; exit 1; }
@@ -603,18 +625,19 @@ gitignore_changed=0
 
 while IFS= read -r -d '' f; do
   [[ "$f" == *.gcs ]] && continue
+  [[ "$(basename "$f")" == .gitignore ]] && continue
 
   size="$(stat -c '%s' "$f")"
   if (( size >= threshold_bytes )); then
     pushed_any=1
     echo "Pushing: $f"
-    "$backend" add --local "$f" --no-commit --no-push "${pass_args[@]}"
+    "$backend" add --local "$f" "${pass_args[@]}"
 
     rel="$(realpath "$f")"
     rel="${rel#$repo_root/}"
     pointer_paths+=("$rel.gcs")
   fi
-done < <(find "$target" -type f -print0)
+done < <(find "$target" -name .git -prune -o -type f -print0)
 
 if [[ "$pushed_any" -eq 0 ]]; then
   echo "No files at or above ${threshold_mb} MB found under $target"
@@ -622,7 +645,7 @@ if [[ "$pushed_any" -eq 0 ]]; then
 fi
 
 if [[ -f "$repo_root/.gitignore" ]]; then
-  if ! git diff --quiet -- "$repo_root/.gitignore" 2>/dev/null; then
+  if [[ -n "$(git -C "$repo_root" status --porcelain -- .gitignore)" ]]; then
     gitignore_changed=1
   fi
 fi
@@ -638,7 +661,7 @@ if [[ "$do_commit" -eq 1 ]]; then
   if [[ "${#add_args[@]}" -gt 0 ]]; then
     git add "${add_args[@]}"
     if ! git diff --cached --quiet -- "${add_args[@]}" 2>/dev/null; then
-      git commit -m "Add GCS pointers under ${target}"
+      git commit -m "Add GCS pointers under ${target}" -- "${add_args[@]}"
       echo "Committed pointers."
     else
       echo "No staged changes to commit."
