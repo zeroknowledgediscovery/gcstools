@@ -26,10 +26,10 @@ echo "Initializing bucket"
 gcsinit
 
 echo "Uploading file"
-gcspush "$TEST_DIR/data/sample.txt"
+gcspush "$TEST_DIR/data/sample.txt" --no-commit --no-push
 
 echo "Uploading directory"
-gcspush "$TEST_DIR/models/run1"
+gcspush "$TEST_DIR/models/run1" --no-commit --no-push
 
 test -f "$TEST_DIR/data/sample.txt.gcs"
 test -f "$TEST_DIR/models/run1.gcs"
@@ -53,4 +53,15 @@ cmp <(printf 'alpha\n') "$TEST_DIR/models/run1/a.txt"
 cmp <(printf 'beta\n') "$TEST_DIR/models/run1/subdir/b.txt"
 
 echo
-echo "PASS: push/pull test succeeded"
+echo "Testing recursive push and historical restoration"
+mkdir -p "$TEST_DIR/recursive"
+printf 'first version\n' > "$TEST_DIR/recursive/version.txt"
+gcspush -r "$TEST_DIR/recursive" -t 0 --no-commit
+cp "$TEST_DIR/recursive/version.txt.gcs" "$TEST_DIR/old.gcs"
+printf 'second version\n' > "$TEST_DIR/recursive/version.txt"
+gcspush "$TEST_DIR/recursive/version.txt" --no-commit
+gcspull "$TEST_DIR/old.gcs"
+cmp <(printf 'first version\n') "$TEST_DIR/old"
+gcspull "$TEST_DIR/recursive/version.txt.gcs"
+cmp <(printf 'second version\n') "$TEST_DIR/recursive/version.txt"
+echo "PASS: push/pull and historical restoration tests succeeded"
